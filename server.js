@@ -15,7 +15,7 @@ const server = http.createServer(app);
 // Allow the React dev server (and later, your deployed frontend) to connect
 const io = new Server(server, {
   cors: {
-    origin: ["http://localhost:5173", "http://localhost:5174"],
+    origin: ["http://localhost:5173", "http://localhost:5174", "https://chatwave-frontend-5lfp.onrender.com"],
     methods: ["GET", "POST"],
   },
 });
