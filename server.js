@@ -1,10 +1,52 @@
 const express = require("express");
 const http = require("http");
 const cors = require("cors");
+const multer = require("multer");
+const path = require("path");
+const fs = require("fs");
 const { Server } = require("socket.io");
 
 const app = express();
 app.use(cors());
+
+// ---------------- File uploads (photos & videos) ----------------
+const uploadDir = path.join(__dirname, "uploads");
+if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir);
+
+const storage = multer.diskStorage({
+  destination: uploadDir,
+  filename: (req, file, cb) => {
+    const unique = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+    cb(null, `${unique}${path.extname(file.originalname)}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 25 * 1024 * 1024 }, // 25 MB max per file
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype.startsWith("image/") || file.mimetype.startsWith("video/")) {
+      cb(null, true);
+    } else {
+      cb(new Error("Only image and video files are allowed"));
+    }
+  },
+});
+
+app.use("/uploads", express.static(uploadDir));
+
+app.post("/upload", (req, res) => {
+  upload.single("file")(req, res, (err) => {
+    if (err) return res.status(400).json({ error: err.message });
+    if (!req.file) return res.status(400).json({ error: "No file uploaded" });
+    const fileType = req.file.mimetype.startsWith("video/") ? "video" : "image";
+    res.json({
+      url: `/uploads/${req.file.filename}`,
+      type: fileType,
+      name: req.file.originalname,
+    });
+  });
+});
 
 app.get("/", (req, res) => {
   res.send("ChatWave server is running.");
@@ -12,16 +54,21 @@ app.get("/", (req, res) => {
 
 const server = http.createServer(app);
 
-// Allow the React dev server (and later, your deployed frontend) to connect
+// Allow the React dev server (and your deployed frontend) to connect
 const io = new Server(server, {
   cors: {
-    origin: ["http://localhost:5173", "http://localhost:5174", "https://chatwave-frontend-5lfp.onrender.com"],
+    origin: [
+      "http://localhost:5173",
+      "http://localhost:5174",
+      "https://chatwave-frontend-5lfp.onrender.com",
+    ],
     methods: ["GET", "POST"],
   },
+  maxHttpBufferSize: 25 * 1024 * 1024,
 });
 
 // In-memory storage — resets whenever the server restarts.
-// roomName -> { users: { socketId: { username } }, messages: [ { id, username, text, time } ] }
+// roomName -> { users: { socketId: { username } }, messages: [ {...} ] }
 const rooms = {};
 
 function getRoomUsers(roomName) {
@@ -42,34 +89,50 @@ io.on("connection", (socket) => {
     if (!rooms[room]) rooms[room] = { users: {}, messages: [] };
     rooms[room].users[socket.id] = { username };
 
-    // Send recent chat history only to the person who just joined
     socket.emit("chat-history", rooms[room].messages);
-
-    // Tell everyone in the room who's online now
     io.to(room).emit("presence-update", getRoomUsers(room));
-
-    // Let others know someone joined (not the joiner themselves)
     socket.to(room).emit("system-message", `${username} joined the room`);
   });
 
-  socket.on("send-message", (text) => {
+  socket.on("send-message", ({ text, fileUrl, fileType, fileName }) => {
     const { username, room } = socket.data;
-    if (!username || !room || !text || !text.trim()) return;
+    if (!username || !room) return;
+    if ((!text || !text.trim()) && !fileUrl) return;
 
     const message = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       username,
-      text: text.trim(),
+      text: text && text.trim() ? text.trim() : null,
+      fileUrl: fileUrl || null,
+      fileType: fileType || null,
+      fileName: fileName || null,
       time: new Date().toISOString(),
+      deleted: false,
     };
 
     if (rooms[room]) {
       rooms[room].messages.push(message);
-      // keep only the last 100 messages per room in memory
-      if (rooms[room].messages.length > 100) rooms[room].messages.shift();
+      if (rooms[room].messages.length > 200) rooms[room].messages.shift();
     }
 
     io.to(room).emit("new-message", message);
+  });
+
+  socket.on("delete-message", ({ messageId, forEveryone }) => {
+    const { username, room } = socket.data;
+    if (!username || !room || !rooms[room]) return;
+    if (!forEveryone) return; // "delete for me" is handled entirely on the client
+
+    const msg = rooms[room].messages.find((m) => m.id === messageId);
+    if (!msg || msg.username !== username) return; // only the sender can delete for everyone
+
+    msg.deleted = true;
+    msg.text = null;
+    msg.fileUrl = null;
+    msg.fileType = null;
+    msg.fileName = null;
+
+    io.to(room).emit("message-deleted", { messageId });
   });
 
   socket.on("typing", () => {
